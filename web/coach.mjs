@@ -96,52 +96,107 @@ export function assess(exercise,pose,p,baseline){
  });
 }
 
-const motion={
- squats:{work:p=>180-leg(body(p,nearSide(p,['hip','knee','ankle']))),keys:['hip','knee','ankle'],rest:20,move:48,depth:p=>thigh(body(p,nearSide(p,['hip','knee'])))},
- pushups:{work:p=>180-arm(body(p,nearSide(p,['shoulder','elbow','wrist']))),keys:['shoulder','elbow','wrist'],rest:34,move:54},
- pullups:{work:p=>180-arm(body(p,nearSide(p,['shoulder','elbow','wrist']))),keys:['shoulder','elbow','wrist'],rest:34,move:60},
- situp:{work:p=>rise(body(p,nearSide(p,['shoulder','hip','ankle']))),keys:['shoulder','hip','ankle'],rest:31,move:55},
- jumping_jacks:{work:p=>(raise(body(p,0))+raise(body(p,1)))/2,keys:['shoulder','elbow','hip'],rest:49,move:106,both:true}
+const motion = {
+  squats: { measure: b => 180 - leg(b), keys: ['hip', 'knee', 'ankle'], rest: 20, move: 48, depth: thigh, label: 'Knee bend' },
+  pushups: { measure: b => 180 - arm(b), keys: ['shoulder', 'elbow', 'wrist'], rest: 34, move: 54, label: 'Elbow bend' },
+  pullups: { measure: b => 180 - arm(b), keys: ['shoulder', 'elbow', 'wrist'], rest: 34, move: 60, label: 'Elbow bend' },
+  situp: { measure: rise, keys: ['shoulder', 'hip', 'ankle'], rest: 31, move: 55, label: 'Torso rise' },
+  jumping_jacks: { measure: raise, keys: ['shoulder', 'elbow', 'hip'], rest: 49, move: 106, both: true, label: 'Arm raise' }
 };
 
-export class RepCoach{
- constructor(id){this.id=id;this.config=motion[id];this.phase='waiting';this.samples=[];this.last=-Infinity;this.reps=0;this.start=0;this.peak=null;this.baseline=null;}
- update(t,landmarks,width,height){
-   // Keep x in image-width units so pixel-space angles match the Python checks.
-   const p=landmarks?.map(l=>[l.x,l.y*height/width,(l.y >= 0 && l.y <= 1) ? (l.visibility ?? 1) : 0]);
-   const fit=key=>[0,1].map(s=>seen(p,key,s)&&key.every(k=>p[joint[k]+s][1]<=height/width));
-   if(!p||!fit(['shoulder','hip','knee','ankle']).some(Boolean)||!fit(this.config.keys)[this.config.both?0:nearSide(p,this.config.keys)]||(this.config.both&&!fit(this.config.keys)[1]))return {seen:false,phase:this.phase};
-   if(t-this.last>.5){this.phase='waiting';this.samples=[];this.peak=null;this.baseline=null;}
-   this.last=t;
-   const v=this.config.work(p);
-   if(!Number.isFinite(v))return {seen:false,phase:this.phase};
-   this.samples.push(v);if(this.samples.length>5)this.samples.shift();
-   if(this.samples.length<3)return {seen:true,phase:this.phase};
-   const sorted=[...this.samples].sort((a,b)=>a-b), sm=sorted[Math.floor(sorted.length/2)];
-   let result;
-   if(sm<=this.config.rest){
-     if(this.phase==='work'&&t-this.start>=.3&&this.peak){
-       const restPose=['squats','pushups'].includes(this.id)?'up':'down';
-       const checks=[...assess(this.id,restPose==='up'?'down':'up',this.peak.p,this.baseline),...assess(this.id,restPose,p,this.baseline)];
-       const byRule = new Map();
-       for (const check of checks) {
-         if (check.severity >= 1/3 && check.severity > (byRule.get(check.id)?.severity ?? 0)) {
-           byRule.set(check.id, check);
-         }
-       }
-       const issues = [...byRule.values()].sort((a,b)=>b.severity-a.severity);
-       result={rep:++this.reps,checks:checks.length,issues};
-     }
-     this.phase='rest';this.start=t;this.peak=null;this.baseline=p;
-   }else if(this.phase==='rest'&&sm>=this.config.move){
-     this.phase='work';
-   }
-   if(this.phase!=='waiting'&&sm>this.config.rest){
-     const peak=this.config.depth?this.config.depth(p):v;
-     if(!this.peak||peak>this.peak.value)this.peak={p,value:peak};
-   }
-   return {seen:true,phase:this.phase,result};
- }
+export class RepCoach {
+  constructor(id) {
+    this.id = id;
+    this.config = motion[id];
+    this.reps = 0;
+    this.lastFrame = null;
+    this.resetMovement();
+  }
+
+  resetMovement() {
+    this.phase = 'waiting';
+    this.samples = [];
+    this.start = null;
+    this.peak = null;
+    this.baseline = null;
+    this.missingSince = null;
+  }
+
+  update(t, landmarks, width, height) {
+    // A slow inference call is different from a frame with a missing person.
+    if (this.lastFrame !== null && t - this.lastFrame > 2) this.resetMovement();
+    this.lastFrame = t;
+    const p = landmarks?.map(l => [
+      l.x, l.y * height / width,
+      l.y >= 0 && l.y <= 1 ? (l.visibility ?? 1) : 0
+    ]);
+    const required = [...new Set(['shoulder', 'hip', 'knee', 'ankle', ...this.config.keys])];
+    const candidates = p ? [0, 1].filter(side => seen(p, required, side)) : [];
+    const complete = this.config.both ? candidates.length === 2 : candidates.length > 0;
+    if (!complete) {
+      if (this.missingSince === null) this.missingSince = t;
+      if (t - this.missingSince >= 0.5 || this.phase === 'work') this.resetMovement();
+      const bestSide = p ? nearSide(p, required) : 0;
+      const missing = p ? required.filter(key => !seen(p, [key], bestSide)) : [];
+      return { seen: false, phase: this.phase, reason: missing.length
+        ? 'Keep your ' + missing.join(', ') + ' visible.'
+        : 'Step back until your whole body is visible.' };
+    }
+    this.missingSince = null;
+
+    // Choose a side only from those whose required joints are all visible.
+    const side = candidates.reduce((best, candidate) => {
+      const confidence = s => required.reduce((sum, key) => sum + p[joint[key] + s][2], 0);
+      return confidence(candidate) > confidence(best) ? candidate : best;
+    });
+    const b = body(p, side);
+    const value = this.config.both
+      ? (this.config.measure(body(p, 0)) + this.config.measure(body(p, 1))) / 2
+      : this.config.measure(b);
+    if (!Number.isFinite(value)) return { seen: false, phase: this.phase, reason: 'Move back so your joints are distinct.' };
+
+    // Smooth a short time window so low frame rates do not add seconds of lag.
+    this.samples.push({ t, value });
+    this.samples = this.samples.filter(sample => t - sample.t <= 0.2).slice(-5);
+    const values = this.samples.map(sample => sample.value).sort((a, b) => a - b);
+    const smoothed = values[Math.floor(values.length / 2)];
+    let result;
+    if (smoothed <= this.config.rest) {
+      if (this.phase === 'work' && t - this.start >= 0.3 && this.peak) {
+        const restPose = ['squats', 'pushups'].includes(this.id) ? 'up' : 'down';
+        const checks = [
+          ...assess(this.id, restPose === 'up' ? 'down' : 'up', this.peak.p, this.baseline),
+          ...assess(this.id, restPose, p, this.baseline)
+        ];
+        const byRule = new Map();
+        for (const check of checks) {
+          if (check.severity >= 1 / 3 && check.severity > (byRule.get(check.id)?.severity ?? 0)) {
+            byRule.set(check.id, check);
+          }
+        }
+        result = {
+          rep: ++this.reps,
+          checks: checks.length,
+          issues: [...byRule.values()].sort((a, b) => b.severity - a.severity)
+        };
+      }
+      this.phase = 'rest';
+      this.start = t;
+      this.peak = null;
+      this.baseline = p;
+    } else if (this.phase === 'rest' && smoothed >= this.config.move) {
+      this.phase = 'work';
+    }
+    if (this.phase !== 'waiting' && smoothed > this.config.rest) {
+      const depth = this.config.depth ? this.config.depth(b) : value;
+      if (!this.peak || depth > this.peak.value) this.peak = { p, value: depth };
+    }
+    return {
+      seen: true, phase: this.phase, result,
+      measurement: this.config.label + ' ' + Math.round(smoothed) + '°',
+      restTarget: this.config.rest
+    };
+  }
 }
 
 export const skeleton=[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32],[0,11],[0,12]];

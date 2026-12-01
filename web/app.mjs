@@ -165,7 +165,7 @@ function renderLive() {
       <div class="side-stack">
         <div class="metrics"><div class="metric"><small>Reps completed</small><strong id="reps">0</strong></div><div class="metric"><small>Elapsed time</small><strong id="clock">00:00</strong></div></div>
         ${historyMarkup()}
-        <p class="legend">Form corrections are highlighted in orange.</p>
+        <p class="legend" id="tracking-detail" role="status">Form corrections are highlighted in orange.</p>
         <button class="primary" id="finish" type="button" hidden>${icon('stop')} Finish workout</button>
       </div>
     </div>`;
@@ -212,7 +212,7 @@ function logResult(result, elapsed) {
     kind:'correction'
   })) : [{
     t:elapsed, rep:result.rep, label:result.checks ? 'Form check' : 'Rep count',
-    text:result.checks ? 'No corrections detected' : 'Rep counted · form unavailable',
+    text:result.checks ? 'No corrections detected' : 'Rep counted · adjust camera angle for form feedback',
     kind:'note'
   }];
   // Insert in reverse so the strongest correction sits at the top of the group.
@@ -294,20 +294,25 @@ async function enableCamera() {
       if (stamp - lastInference < 48 || video.currentTime === lastFrame || video.readyState < 2) return;
       lastFrame = video.currentTime;
       lastInference = stamp;
-      const elapsed = (stamp - active.started) / 1000;
+      const elapsed = (performance.now() - active.started) / 1000;
       try {
         const { landmarks } = model.detectForVideo(video,stamp);
         drawPose(landmarks[0], video.videoWidth, video.videoHeight);
+        const inferenceMs = performance.now() - stamp;
         if (elapsed < 0) {
           setCue(`Starting in ${Math.ceil(-elapsed)}`,current().tip);
           return;
         }
         const state = active.coach.update(elapsed,landmarks[0],video.videoWidth,video.videoHeight);
         $('tracking-tag').textContent = state.seen ? 'POSE DETECTED' : 'STEP INTO FRAME';
+        $('tracking-detail').textContent = state.seen
+          ? state.measurement + ' · ' + (state.phase === 'work' ? 'Return to ≤ ' : 'Start at ≤ ') + state.restTarget + '°'
+            + (inferenceMs > 500 ? ' · Tracking is slow. Move steadily.' : '')
+          : state.reason;
         if (state.result) logResult(state.result,elapsed);
         if (elapsed < (active.holdUntil ?? 0)) return;
-        if (!state.seen) setCue('Step fully into frame',current().tip);
-        else if (state.phase === 'waiting') setCue(current().ready,'Complete the movement and return to the starting position.');
+        if (!state.seen) setCue('Step fully into frame',state.reason);
+        else if (state.phase === 'waiting') setCue(current().ready,state.measurement + ' · Start at ≤ ' + state.restTarget + '°.');
         else if (state.phase === 'rest') setCue('Ready for your next rep','Move at a steady pace.');
         else setCue('Return to start','Finish the movement to count this rep.');
       } catch (error) {
